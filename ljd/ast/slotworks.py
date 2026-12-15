@@ -7,7 +7,7 @@ import os
 import logging
 import ljd.ast.nodes as nodes
 import ljd.ast.traverse as traverse
-from ljd.ast.helpers import insert_table_record
+from ljd.ast.helpers import insert_table_record, is_valid_name
 
 from typing import List
 from dataclasses import dataclass
@@ -370,8 +370,6 @@ LIST_TYPES = (nodes.VariablesList,
               nodes.ExpressionsList,
               nodes.StatementsList)
 
-OPERATOR_TYPES = (nodes.BinaryOperator, nodes.UnaryOperator)
-
 
 def _get_holder(path):
     for node in reversed(path[:-1]):
@@ -419,18 +417,6 @@ def _eliminate_simple_cases(simple):
                 if first.identifier.name is None:
                     first.identifier.name = 'slot%d' % first.identifier.slot
                 continue
-        elif isinstance(src, OPERATOR_TYPES) \
-                and isinstance(holder, nodes.GetItem) \
-                and holder.key == dst \
-                and isinstance(ref.path[-3], nodes.FunctionCall):
-            # Handle a special case where a function has been incorrectly marked as a method now that
-            # a slot will be reduced to an expression with an operator
-            function = ref.path[-3]
-            if function.is_method and \
-                    (not isinstance(function, nodes.GetItem)
-                     or function.key.type != nodes.Constant.T_STRING):
-                function.arguments.contents.insert(0, holder.table)
-                function.is_method = False
 
         _mark_invalidated(info.assignment)
 
@@ -1022,10 +1008,11 @@ class _SimplifyVisitor(traverse.Visitor):
         arg0 = args[0]
         if not isinstance(func, nodes.GetItem) or not isinstance(func.table, nodes.Identifier):
             return
-        elif isinstance(func.key, nodes.Identifier):
-            if func.key.type != nodes.Identifier.T_SLOT:
-                return
-        elif not isinstance(func.key, nodes.Constant) or func.key.type != nodes.Constant.T_STRING:
+
+        # Lua's colon syntax requires a literal name. Keep both receiver
+        # references in obj[key](obj, ...) so a call producing obj stays
+        # in a temporary and is evaluated only once.
+        if not is_valid_name(func.key):
             return
 
         table = func.table

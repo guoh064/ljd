@@ -1025,7 +1025,39 @@ def _find_expression_slot(body):
     return slot
 
 
+def _branches_update_receiver(start, end, body):
+    # In "x = x[k](...) else x = x[k]", both arms read the original x.
+    # Folding this diamond can substitute the call result into the other arm
+    # and run the call twice. A false/nil result must also be preserved.
+    if len(body) != 2 or not isinstance(start.warp, nodes.ConditionalWarp):
+        return False
+    if {start.warp.true_target, start.warp.false_target} != set(body):
+        return False
+    values = []
+    for block in body:
+        if (not isinstance(block.warp, nodes.UnconditionalWarp) or block.warp.target is not end
+                or len(block.contents) != 1 or not isinstance(block.contents[0], nodes.Assignment)):
+            return False
+        assignment = block.contents[0]
+        if len(assignment.destinations.contents) != 1 or len(assignment.expressions.contents) != 1:
+            return False
+        dest = assignment.destinations.contents[0]
+        if not isinstance(dest, nodes.Identifier) or dest.type != nodes.Identifier.T_SLOT:
+            return False
+        value = assignment.expressions.contents[0]
+        lookup = value.function if isinstance(value, nodes.FunctionCall) else value
+        if not isinstance(lookup, nodes.GetItem) or not is_equal(lookup.table, dest):
+            return False
+        values.append(value)
+    if isinstance(values[1], nodes.FunctionCall):
+        values.reverse()
+    return isinstance(values[0], nodes.FunctionCall) and is_equal(values[0].function, values[1], strict=False)
+
+
 def _unwarp_logical_expression(start, end, body):
+    if _branches_update_receiver(start, end, body):
+        raise _ExternalExpressionBranch()
+
     slot = _find_expression_slot(body)
 
     if slot is None:

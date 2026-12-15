@@ -1,5 +1,41 @@
+import re
+
 import ljd.ast.nodes as nodes
 import ljd.ast.traverse as traverse
+
+
+VALID_IDENTIFIER = re.compile(r'[a-zA-Z_]\w*')
+
+RESERVED_WORDS = {
+    "and",
+    "break",
+    "do",
+    "else",
+    "elseif",
+    "end",
+    "false",
+    "for",
+    "function",
+    "if",
+    "in",
+    "local",
+    "nil",
+    "not",
+    "or",
+    "repeat",
+    "return",
+    "then",
+    "true",
+    "until",
+    "while"
+}
+
+
+def is_valid_name(key):
+    """Only literal Lua names can follow a dot or colon."""
+    return (isinstance(key, nodes.Constant) and key.type == nodes.Constant.T_STRING
+            and VALID_IDENTIFIER.fullmatch(key.value) is not None
+            and key.value not in RESERVED_WORDS)
 
 
 def insert_table_record(constructor, key, value, replace, allow_duplicates=True):

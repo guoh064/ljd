@@ -2,13 +2,12 @@
 # Copyright (C) 2013 Andrian Nord. See Copyright Notice in main.py
 #
 
-import re
 import sys
 import traceback
-import warnings
 
 import ljd.ast.nodes as nodes
 import ljd.ast.traverse as traverse
+from ljd.ast.helpers import RESERVED_WORDS, is_valid_name
 import ljd
 from ljd.bytecode.instructions import SLOT_FALSE, SLOT_TRUE
 
@@ -44,32 +43,6 @@ STATEMENT_REPEAT_UNTIL = 7
 STATEMENT_WHILE = 8
 
 STATEMENT_FUNCTION = 9
-
-VALID_IDENTIFIER = re.compile(r'^[a-zA-Z_][\w]*$')
-
-RESERVED_WORDS = [
-    "and",
-    "break",
-    "do",
-    "else",
-    "elseif",
-    "end",
-    "false",
-    "for",
-    "function",
-    "if",
-    "in",
-    "local",
-    "nil",
-    "not",
-    "or",
-    "repeat",
-    "return",
-    "then",
-    "true",
-    "until",
-    "while"
-]
 
 LIST_TYPES = (nodes.VariablesList,
               nodes.IdentifiersList,
@@ -300,7 +273,7 @@ class Visitor(traverse.Visitor):
         self._write("}")
 
     def visit_table_record(self, node):
-        if self._is_valid_name(node.key):
+        if is_valid_name(node.key):
             self._write(node.key.value)
 
             self._skip(node.key)
@@ -437,16 +410,6 @@ class Visitor(traverse.Visitor):
             return False
 
         return node.type == nodes.Identifier.T_BUILTIN
-
-    @staticmethod
-    def _is_valid_name(key):
-        if not isinstance(key, nodes.Constant) or key.type != key.T_STRING:
-            return False
-
-        if not VALID_IDENTIFIER.match(key.value):
-            return False
-
-        return key.value not in RESERVED_WORDS
 
     # ##
 
@@ -602,11 +565,13 @@ class Visitor(traverse.Visitor):
         if not node.contents:
             return
 
-        for subnode in node.contents[:-1]:
+        for index, subnode in enumerate(node.contents):
+            if index:
+                self._write(", ")
+            # KNIL can share one primitive across several argument positions.
+            # Suppress automatic traversal, never a distinct list position.
+            self._visited_nodes[-1].discard(subnode)
             self._visit(subnode)
-            self._write(", ")
-
-        self._visit(node.contents[-1])
 
     visit_identifiers_list = _visit_comma_separated_list
 
@@ -649,10 +614,10 @@ class Visitor(traverse.Visitor):
         key = node.key
         base = node.table
 
-        is_valid_name = self._is_valid_name(key)
+        valid_name = is_valid_name(key)
 
         if self._is_global(node):
-            assert is_valid_name
+            assert valid_name
 
             self._skip(base)
             self._skip(key)
@@ -673,7 +638,7 @@ class Visitor(traverse.Visitor):
         if base_is_constructor:
             self._write(")")
 
-        if is_valid_name:
+        if valid_name:
             self._write(".")
             self._write(key.value)
             self._skip(key)
@@ -693,11 +658,8 @@ class Visitor(traverse.Visitor):
 
         func = node.function
 
-        # We are going to modify this list so we can remove the first argument
-        args = node.arguments.contents
-
         if node.is_method:
-            func = node.function
+            assert is_valid_name(func.key)
             base = func.table
             base_is_constructor = isinstance(base, nodes.TableConstructor) \
                                   or isinstance(base, OPERATOR_TYPES) \
@@ -713,19 +675,7 @@ class Visitor(traverse.Visitor):
 
             self._write(":")
 
-            if self._is_valid_name(func.key):
-                self._write(func.key.value)
-            else:
-                warnings.warn("Invalid function name: %s" % func.key)
-                if isinstance(func.key, nodes.Identifier):
-                    if func.key.type == nodes.Identifier.T_SLOT:
-                        val = 'slot%s_%s' % (func.key.slot, func.key.name)
-                    else:
-                        val = str(func.key.name)
-                else:
-                    val = str(func.key)
-                self._write('__%s__' % val)
-
+            self._write(func.key.value)
             self._skip(func.key)
 
             self._skip(node.function)
@@ -736,12 +686,11 @@ class Visitor(traverse.Visitor):
 
             self._skip(node.arguments)
         else:
-            # handle anonymous function
-            is_anon = isinstance(func, nodes.FunctionDefinition)
-            if is_anon:
+            needs_parens = isinstance(func, (nodes.FunctionDefinition, *OPERATOR_TYPES))
+            if needs_parens:
                 self._write("(")
             self._visit(node.function)
-            if is_anon:
+            if needs_parens:
                 self._write(")")
 
             self._write("(")
@@ -883,8 +832,15 @@ class Visitor(traverse.Visitor):
 
     # ##
 
+    def _needs_terminal_block(self, node):
+        # Lua 5.1 requires return and break to be last in their block.
+        parent = self._path[-2]
+        return isinstance(parent, nodes.StatementsList) and parent.contents[-1] is not node
+
     def visit_return(self, node):
         self._start_statement(STATEMENT_RETURN)
+        if self._needs_terminal_block(node):
+            self._write("do ")
 
         if len(node.returns.contents) > 0:
             self._write("return ")
@@ -893,13 +849,19 @@ class Visitor(traverse.Visitor):
 
         self._visit(node.returns)
 
+        if self._needs_terminal_block(node):
+            self._write(" end")
         self._end_statement(STATEMENT_RETURN)
 
     def visit_break(self, node):
         self._start_statement(STATEMENT_BREAK)
+        if self._needs_terminal_block(node):
+            self._write("do ")
 
         self._write("break")
 
+        if self._needs_terminal_block(node):
+            self._write(" end")
         self._end_statement(STATEMENT_BREAK)
 
     # ##
@@ -987,13 +949,17 @@ class Visitor(traverse.Visitor):
         lines = node.value.count("\n")
 
         if lines > 2:
-            self._write("[[")
+            # The closing delimiter may overlap the final characters of the value.
+            equals = ""
+            while "]" + equals + "]" in node.value + "]" or (not equals and "[[" in node.value):
+                equals += "="
+            self._write("[" + equals + "[")
 
             self._write("\n")
 
             self._write(node.value)
 
-            self._write("]]")
+            self._write("]" + equals + "]")
         else:
             text = node.value
 
@@ -1101,6 +1067,20 @@ def _get_next_significant(queue, i):
         return CMD_END_BLOCK,
 
 
+def _needs_separator(queue, i):
+    # Only prefix expressions can continue as a call on the next line.
+    if (queue[i][1] not in (STATEMENT_ASSIGNMENT, STATEMENT_FUNCTION_CALL, STATEMENT_REPEAT_UNTIL)
+            or i + 2 >= len(queue) or queue[i + 1][0] != CMD_START_STATEMENT
+            or queue[i + 2][:2] != (CMD_WRITE, "(")):
+        return False
+    previous = queue[i - 1]
+    if previous[0] != CMD_WRITE:
+        return False
+    _, fmt, args, kwargs = previous
+    token = fmt.format(*args, **kwargs) if args or kwargs else str(fmt)
+    return token in (")", "]") or (token.isidentifier() and token not in RESERVED_WORDS)
+
+
 def _process_queue(fd, queue, wanted_tokens):
     indent = 0
 
@@ -1119,6 +1099,8 @@ def _process_queue(fd, queue, wanted_tokens):
             # assert line_broken
             pass
         elif cmd[0] == CMD_END_STATEMENT:
+            if _needs_separator(queue, i):
+                wrapped_write(fd, ";")
             wrapped_write(fd, "\n")
             line_num += 1
             line_broken = True
