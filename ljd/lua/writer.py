@@ -544,6 +544,10 @@ class Visitor(traverse.Visitor):
 
         self._push_state()
 
+        if getattr(node, "_capture_names", None):
+            self._write("local " + ", ".join(node._capture_names))
+            self._end_line()
+
         if comment_empty_blocks and len(self._path) > 1:
             add_comment = False
             if len(node.contents) == 0:

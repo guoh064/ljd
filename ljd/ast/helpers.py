@@ -127,6 +127,8 @@ def has_same_table(node, table):
             self.current_function_depth -= 1
 
         def visit_identifier(self, node):
+            if self.current_function_depth == 0 and is_equal(self.table, node):
+                self.found = True
             if self.current_function_depth > 0 and node.type == node.T_UPVALUE:
                 if getattr(self.table, "name", False) == node.name:  # Use False to avoid matches on None
                     self.found = True

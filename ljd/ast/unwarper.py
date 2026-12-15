@@ -210,7 +210,70 @@ def _trim_redundant_returns(node):
 # ## IFs AND EXPRESSIONs PROCESSING
 # ##
 
+def _restore_short_circuit_operands(blocks):
+    for first, middle, fallback in zip(blocks, blocks[1:], blocks[2:]):
+        start, test = first.warp, middle.warp
+        if (not isinstance(start, nodes.ConditionalWarp) or start.true_target is not middle
+                or not isinstance(test, nodes.ConditionalWarp) or test.true_target is not fallback
+                or start.false_target not in (fallback, test.false_target)
+                or len(middle.contents) != 1 or not isinstance(middle.contents[0], nodes.Assignment)):
+            continue
+        assignment = middle.contents[0]
+        if len(assignment.destinations.contents) != 1 or len(assignment.expressions.contents) != 1:
+            continue
+        dest = assignment.destinations.contents[0]
+        condition = test.condition
+        negated = isinstance(condition, nodes.UnaryOperator) and condition.type == condition.T_NOT
+        read = condition.operand if negated else condition
+        if (not isinstance(dest, nodes.Identifier) or dest.type != dest.T_SLOT
+                or not is_equal(read, dest) or getattr(test, '_slot', None) != dest.slot
+                or getattr(assignment, '_captured', False)):
+            continue
+        if _find_warps_to(blocks, middle) != [first]:
+            continue
+        # A shared fallback is reached when either test fails. Keep
+        # the first test inside the assignment so the fallback is still
+        # reachable when the first test fails (also for nested branches).
+        if start.false_target is fallback and negated:
+            exits = ([fallback.warp.true_target, fallback.warp.false_target]
+                     if isinstance(fallback.warp, nodes.ConditionalWarp) else [fallback])
+            if not all(_writes_result(arm, dest, test.false_target) for arm in exits):
+                continue
+            if any(has_same_table(arm.contents[0].expressions.contents[0], dest) for arm in exits):
+                continue
+            if fallback not in exits and (fallback.contents or has_same_table(fallback.warp.condition, dest)):
+                continue
+            expr = nodes.BinaryOperator()
+            expr.type = expr.T_LOGICAL_AND
+            expr.left, expr.right = start.condition, assignment.expressions.contents[0]
+            assignment.expressions.contents[0] = expr
+            _set_flow_to(first, middle)
+        elif (start.false_target is test.false_target and getattr(start, '_slot', None) == dest.slot
+              and _writes_result(fallback, dest, test.false_target)
+              and _find_warps_to(blocks, fallback) == [middle]
+              and not has_same_table(fallback.contents[0].expressions.contents[0], dest)):
+            # Both tests can provide the result. Rebuild the inner operand
+            # before the ordinary expression pass handles the outer test.
+            expr = nodes.BinaryOperator()
+            expr.type = expr.T_LOGICAL_OR if negated else expr.T_LOGICAL_AND
+            expr.left = assignment.expressions.contents[0]
+            expr.right = fallback.contents[0].expressions.contents[0]
+            fallback.contents[0].expressions.contents[0] = expr
+            middle.contents.clear()
+            _set_flow_to(middle, fallback)
+
+
+def _writes_result(block, dest, join):
+    if (not isinstance(block.warp, nodes.UnconditionalWarp) or block.warp.target is not join
+            or len(block.contents) != 1 or not isinstance(block.contents[0], nodes.Assignment)):
+        return False
+    write = block.contents[0]
+    return (len(write.destinations.contents) == len(write.expressions.contents) == 1
+            and is_equal(write.destinations.contents[0], dest))
+
+
 def _unwarp_expressions(blocks):
+    _restore_short_circuit_operands(blocks)
     pack = []
     pack_set = set()
 
@@ -1064,6 +1127,14 @@ def _unwarp_logical_expression(start, end, body):
         warnings.warn('slot is None!')
         return
 
+    # Folding into one expression discards surviving writes to other
+    # destinations, including values needed by nested callbacks.
+    for block in body:
+        for statement in block.contents:
+            if isinstance(statement, nodes.Assignment) and any(
+                    not is_equal(dst, slot) for dst in statement.destinations.contents):
+                raise _ExternalExpressionBranch()
+
     true, false, body = _get_terminators(body)
 
     expression = _compile_expression([start] + (body or []), end, true, false)
@@ -1071,6 +1142,10 @@ def _unwarp_logical_expression(start, end, body):
     dst = copy.deepcopy(slot)
 
     assignment = nodes.Assignment()
+    if getattr(dst, "_captured", False):
+        assignment._captured = True
+    if getattr(dst, "_multiple_blocks", False):
+        assignment._used_in_successor = True
     assignment.destinations.contents.append(dst)
     assignment.expressions.contents.append(expression)
 

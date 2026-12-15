@@ -30,6 +30,7 @@ class SimpleLoopWarpSwapper(traverse.Visitor):
             return
 
         # Process UCLO returns. Prefer breaks when possible.
+        moved_exits = set()
         for blocks, i in state.jumps:
             use_break = False
 
@@ -44,11 +45,17 @@ class SimpleLoopWarpSwapper(traverse.Visitor):
 
             if use_break:
                 statement = nodes.Break()
+            elif target in moved_exits:
+                # Later UCLO jumps still lead to this shared function exit.
+                # Keep their edges intact for the control-flow pass.
+                continue
             elif not target.contents:
                 warnings.warn('target.contents is empty, skip blocks')
                 continue
             else:
                 statement = target.contents[0]
+                if isinstance(statement, nodes.Return) and not statement.returns.contents:
+                    moved_exits.add(target)
                 target.contents = []
 
             block.contents.append(statement)
@@ -340,7 +347,7 @@ class MutatorVisitor(traverse.Visitor):
 
             src = statement.expressions.contents[0]
 
-            if has_same_table(src, table):
+            if has_same_table(src, table) or has_same_table(dst.key, table):
                 break
 
             success = insert_table_record(constructor, dst.key, src, False)

@@ -1,7 +1,6 @@
 #
 # Copyright (C) 2013 Andrian Nord. See Copyright Notice in main.py
 #
-import warnings
 
 import ljd.ast.nodes as nodes
 import ljd.bytecode.instructions as ins
@@ -53,6 +52,20 @@ def _build_function_definition(prototype, header):
 
     instructions = prototype.instructions
     node.statements.contents = _build_function_blocks(state, instructions)
+    if header.flags.is_stripped:
+        node._closes = []
+        for pc, op in enumerate(instructions):
+            if not pc or op.opcode != ins.UCLO.opcode:
+                continue
+            # Jumping to a shared return closes only the exiting path.
+            # A return may also read the just-closed register directly.
+            target = get_jump_destination(pc, op)
+            if (op.A == 0 or target == pc + 1) and target < len(instructions) and (
+                    instructions[target].opcode in (ins.RET.opcode, ins.RET1.opcode,
+                                                    ins.RET0.opcode, ins.RETM.opcode)):
+                continue
+            node._closes.append((pc, op.A))
+        node._bindings = {}
 
     return node
 
@@ -530,6 +543,7 @@ def _build_var_assignment(state, addr, instruction):
 
     elif opcode == ins.FNEW.opcode:
         expression = _build_function(state, instruction.CD)
+        expression._creation_pc = addr
 
     elif opcode == ins.TNEW.opcode:
         expression = nodes.TableConstructor()
@@ -1246,10 +1260,11 @@ def _fix_broken_unary_expressions(state, instructions):
 
 def _insert_instruction(state, instructions, index, new_instruction):
     preceding_index = index - 1
-    line_mapping = state.debuginfo.addr_to_line_map[preceding_index]
-
+    # Stripped prototypes have no source lines to shift.
+    lines = state.debuginfo.addr_to_line_map
+    if lines:
+        lines.insert(index, lines[preceding_index])
     instructions.insert(index, new_instruction)
-    state.debuginfo.addr_to_line_map.insert(index, line_mapping)
 
     # Offset
     shift = 1
@@ -1263,10 +1278,9 @@ def _insert_instruction(state, instructions, index, new_instruction):
 
 def _remove_instruction(state, instructions, index):
     removed_instruction = instructions.pop(index)
-    if not state.debuginfo.addr_to_line_map:
-        warnings.warn('skip pop %s from empty state.debuginfo.addr_to_line_map' % index)
-    else:
-        state.debuginfo.addr_to_line_map.pop(index)
+    lines = state.debuginfo.addr_to_line_map
+    if lines:
+        lines.pop(index)
 
     # Offset
     shift = -1

@@ -34,6 +34,7 @@ import ljd.rawdump.code
 import ljd.pseudoasm.writer
 import ljd.pseudoasm.instructions
 import ljd.ast.builder
+import ljd.ast.closures
 import ljd.ast.slotworks
 import ljd.ast.validator
 import ljd.ast.locals
@@ -85,6 +86,8 @@ def decompile(header, prototype):
     ljd.ast.validator.validate(ast, warped=False)
     ljd.ast.locals.mark_locals(ast, alt_mode=True)
     ljd.ast.locals.mark_local_definitions(ast)
+    if header.flags.is_stripped:
+        ljd.ast.closures.bind(ast)
     return ast
 
 

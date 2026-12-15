@@ -6,8 +6,9 @@ import warnings
 import os
 import logging
 import ljd.ast.nodes as nodes
+import ljd.ast.closures as closures
 import ljd.ast.traverse as traverse
-from ljd.ast.helpers import insert_table_record, is_valid_name
+from ljd.ast.helpers import insert_table_record, is_valid_name, is_equal, has_same_table
 
 from typing import List
 from dataclasses import dataclass
@@ -112,7 +113,7 @@ def _eliminate_temporary(ast, slots, ignore_ambiguous=True, safe_mode=True, unwa
     _eliminate_iterators(data.iterators)
 
 
-def _fill_refs(data: RefsProcessData, ignore_ambiguous=True, safe_mode=True):
+def _fill_refs(data: RefsProcessData, ignore_ambiguous=True, safe_mode=True, *, simple_only=False):
     """
     A SlotInfo represents a slot being used in a specific, limited context. There must be only
     one write into the slot, but there can by any number of reads from it.
@@ -132,6 +133,10 @@ def _fill_refs(data: RefsProcessData, ignore_ambiguous=True, safe_mode=True):
 
     for info in data.slots:
         assignment = info.assignment
+        if getattr(assignment, "_captured", False):
+            if not simple_only:
+                data.unsafe.append(info)
+            continue
 
         if not isinstance(assignment, nodes.Assignment):
             assert isinstance(assignment, (nodes.IteratorWarp,
@@ -147,6 +152,11 @@ def _fill_refs(data: RefsProcessData, ignore_ambiguous=True, safe_mode=True):
         is_massive = len(assignment.destinations.contents) > 1
 
         if is_massive:
+            # The second pass consumes only simple substitutions. Revisiting
+            # multi-result calls removes iterator candidates a second time.
+            # KNIL is different: its destinations are independent simple values.
+            if simple_only and not isinstance(assignment.expressions.contents[0], nodes.Primitive):
+                continue
             _fill_massive_refs(info, data, ignore_ambiguous, safe_mode)
         else:
             _fill_simple_refs(info, data, ignore_ambiguous, safe_mode)
@@ -159,7 +169,7 @@ def _recheck_unsafe_cases(ast, unsafe, ignore_ambiguous, safe_mode=True, unwarpe
     blocks = set()
     slots = set()
     for info in unsafe:
-        slots.add(str(info.slot) + "#" + str(info.slot_id))
+        slots.add((info.slot, info.slot_id))
         if not unwarped:
             for ref in info.references[1:]:
                 for node in reversed(ref.path):
@@ -179,15 +189,13 @@ def _recheck_unsafe_cases(ast, unsafe, ignore_ambiguous, safe_mode=True, unwarpe
         # Collect slots in the block, but only keep those that were deemed unsafe to eliminate before.
         new_slots, _ = _collect_slots(node, unwarped=unwarped)
         if safe_mode:
-            for idx, info in enumerate(new_slots):
-                if (str(info.slot) + "#" + str(info.slot_id)) not in slots:
-                    del new_slots[idx]
+            new_slots = [info for info in new_slots if (info.slot, info.slot_id) in slots]
 
         _sort_slots(new_slots)
 
         new_data = RefsProcessData(new_slots, [], [], [], [], [])
 
-        _fill_refs(new_data, ignore_ambiguous and safe_mode, safe_mode)
+        _fill_refs(new_data, ignore_ambiguous and safe_mode, safe_mode, simple_only=True)
         _eliminate_simple_cases(new_data.simple)
 
     if unwarped:
@@ -242,6 +250,16 @@ def _fill_massive_refs(info: 'SlotInfo', data: RefsProcessData, ignore_ambiguous
     if isinstance(holder, nodes.Assignment):
         dst = holder.destinations.contents[0]
 
+        # Multiple definite reads already rule out substitution. Pruning
+        # candidates here would corrupt shared identifiers on a later pass.
+        result = info.references[0].identifier
+        if (getattr(result, "_multiple_blocks", False)
+                or any(ref.identifier.id != -1 or _is_successor_read(ref, info.slot_id)
+                       for ref in info.references[2:])):
+            # A later, block-local pass cannot see the other consumers.
+            result._multiple_blocks = True
+            data.unsafe.append(info)
+            return
         _remove_invalid_references()
 
         # It's perfectly valid for there to be >2 references. This does mean we can't eliminate them as
@@ -264,6 +282,14 @@ def _fill_massive_refs(info: 'SlotInfo', data: RefsProcessData, ignore_ambiguous
             data.unsafe.append(info)
             return
         data.iterators.append((info, src, holder))
+
+
+def _is_successor_read(ref, slot_id):
+    # Loop indices and iterator variables are definitions, even when the
+    # register number matches a value left over from an earlier block.
+    if isinstance(ref.path[-2], (nodes.NumericLoopWarp, nodes.VariablesList)):
+        return False
+    return getattr(ref.identifier, "_ids", None) == [slot_id]
 
 
 def _fill_simple_refs(info, data: RefsProcessData, ignore_ambiguous, safe_mode=True):
@@ -294,9 +320,16 @@ def _fill_simple_refs(info, data: RefsProcessData, ignore_ambiguous, safe_mode=T
     # Note that when debugging this, it may be wise to disable mutator.py - it can interfere
     # with the results and move things into the constructor that otherwise wouldn't be.
     all_ctor_refs = True
+    used_in_successor = False
 
     for ref in info.references[1:]:
+        if (src_is_table and ref.identifier.id == -1
+                and len(getattr(ref.identifier, "_ids", ())) > 1):
+            # A default table in "provided or {}" cannot replace the
+            # merged value when a later block is simplified in isolation.
+            info.assignment._used_in_successor = True
         if ignore_ambiguous and ref.identifier.id == -1:
+            used_in_successor |= _is_successor_read(ref, info.slot_id)
             continue
 
         holder = _get_holder(ref.path)
@@ -331,14 +364,11 @@ def _fill_simple_refs(info, data: RefsProcessData, ignore_ambiguous, safe_mode=T
                     assert tst_holder != ref.path[-2]
                     assert tst_holder != holder
         
-        # Could be more then one reference here
-        if src_is_table and is_element and is_dst and all_ctor_refs:
-            if holder.table != ref.identifier:
-                warnings.warn('holder.table %s != ref.identifier %s' % (holder.table, ref.identifier))
-                new_simple.append((info, ref, None))
-                all_ctor_refs = False
-            else:
-                data.tables.append((info, ref))
+        # In t[key] = value the key may itself be a table. Only writes
+        # through the receiver can become records in its constructor.
+        if (src_is_table and is_element and is_dst and all_ctor_refs
+                and holder.table is ref.identifier):
+            data.tables.append((info, ref))
         else:
             new_simple.append((info, ref, None))
             all_ctor_refs = False
@@ -359,6 +389,13 @@ def _fill_simple_refs(info, data: RefsProcessData, ignore_ambiguous, safe_mode=T
     # third use, it cannot be moved into the constructor (well, mutator will move it in, but it'll
     # be safe from being eliminated)
     nr_simple_cases = len(new_simple)
+    # A read reached from a single definition can still lack a block-local
+    # id. Inlining the local use would delete the assignment needed later.
+    # Remember this when simplification revisits the defining block alone.
+    if used_in_successor and nr_simple_cases and len(info.assignment.destinations.contents) == 1:
+        info.assignment._used_in_successor = True
+    if getattr(info.assignment, "_used_in_successor", False):
+        return
     if nr_simple_cases == 1 or (not safe_mode and nr_simple_cases == 2):
         data.simple += new_simple
     elif nr_simple_cases > 1:
@@ -379,7 +416,55 @@ def _get_holder(path):
     return None
 
 
+def _contains_call(expr):
+    if isinstance(expr, nodes.BinaryOperator):
+        return _contains_call(expr.left) or _contains_call(expr.right)
+    if isinstance(expr, nodes.UnaryOperator):
+        return _contains_call(expr.operand)
+    return isinstance(expr, nodes.FunctionCall)
+
+
+def _changes_evaluation_order(info, ref, source, positions):
+    # Calls evaluated before a conditional must not become optional
+    # just because their only remaining use is on the right of and/or.
+    call = _contains_call(source)
+    # A table constructor can evaluate keys and values, including
+    # lookups through __index, even if the table itself is never read.
+    if (call or isinstance(source, nodes.TableConstructor)) and any(
+            isinstance(op, nodes.BinaryOperator)
+            and op.type in (op.T_LOGICAL_AND, op.T_LOGICAL_OR)
+            and op.right is child for op, child in zip(ref.path, ref.path[1:])):
+        return True
+    if not isinstance(source, (nodes.GetItem, nodes.FunctionCall)):
+        return False
+    path = info.references[0].path
+    if len(path) < 4 or not isinstance(path[-4], nodes.Block):
+        return False
+    block = path[-4]
+    if block not in ref.path:
+        return False
+    use = ref.path[ref.path.index(block) + 1]
+    if block not in positions:
+        positions[block] = {stmt: i for i, stmt in enumerate(block.contents)}
+    indices = positions[block]
+    if use not in indices or info.assignment not in indices:
+        return False
+    for i in range(indices[info.assignment] + 1, indices[use]):
+        statement = block.contents[i]
+        if isinstance(statement, nodes.FunctionCall) and call:
+            return True
+        if not isinstance(statement, nodes.Assignment):
+            continue
+        # Keep a field snapshot before a reset. Likewise do not delay
+        # a call past an observable store, even if its result is used once.
+        for dst in statement.destinations.contents:
+            if isinstance(dst, nodes.GetItem) and (call or is_equal(dst, source, strict=False)):
+                return True
+    return False
+
+
 def _eliminate_simple_cases(simple):
+    positions = {}
     for info, ref, src in simple:
         holder = ref.path[-2]
         dst = ref.identifier
@@ -418,7 +503,16 @@ def _eliminate_simple_cases(simple):
                     first.identifier.name = 'slot%d' % first.identifier.slot
                 continue
 
-        _mark_invalidated(info.assignment)
+        if _changes_evaluation_order(info, ref, src, positions):
+            info.assignment._used_in_successor = True
+            continue
+
+        # KNIL initializes each destination independently.
+        destinations = info.assignment.destinations.contents
+        if len(destinations) > 1 and isinstance(src, nodes.Primitive):
+            destinations.remove(info.references[0].identifier)
+        else:
+            _mark_invalidated(info.assignment)
 
         if isinstance(holder, LIST_TYPES):
             conts = holder.contents
@@ -430,6 +524,8 @@ def _eliminate_simple_cases(simple):
 
 
 def _eliminate_into_table_constructors(tables):
+    positions = {}
+    cursors = {}
     for info, ref in tables:
         constructor = info.assignment.expressions.contents[0]
         table_element = ref.path[-2]
@@ -441,6 +537,28 @@ def _eliminate_into_table_constructors(tables):
         key = table_element.key
         value = assignment.expressions.contents[0]
 
+        # A surviving temporary between TNEW and TSET may supply the
+        # key or value. Do not move the store ahead of its definition.
+        if not _is_invalidated(info.assignment) and len(ref.path) >= 5:
+            block = ref.path[-5]
+            if isinstance(block, nodes.Block):
+                if block not in positions:
+                    positions[block] = {stmt: i for i, stmt in enumerate(block.contents)}
+                indices = positions[block]
+                start = cursors.get((block, info.assignment), indices.get(info.assignment))
+                stop = indices.get(assignment)
+                if start is None or stop is None:
+                    # A different block can compute the field through an
+                    # arbitrary branch. Wait for control flow reconstruction.
+                    continue
+                if any(not _is_invalidated(block.contents[i]) for i in range(start + 1, stop)):
+                    continue
+                cursors[block, info.assignment] = stop - 1
+        if has_same_table(key, ref.identifier):
+            continue
+        if (isinstance(value, nodes.FunctionCall)
+                and any(is_equal(arg, ref.identifier) for arg in value.arguments.contents)):
+            continue
         success = insert_table_record(constructor, key, value, False)
 
         # If this would involve overwriting another record, handle it normally
@@ -478,6 +596,14 @@ def _eliminate_mass_assignments(massive):
             continue
 
         destinations = info.assignment.destinations.contents
+        if isinstance(globalvar, nodes.GetItem) and any(
+                isinstance(operand, nodes.Identifier) and operand.type == operand.T_SLOT
+                and operand.id >= info.slot_id for operand in (globalvar.table, globalvar.key)):
+            continue
+        if isinstance(globalvar, nodes.GetItem) and any(
+                is_equal(globalvar.key, other) or is_equal(globalvar.table, other)
+                for other in destinations):
+            continue
         found = _replace_node_in_list(destinations, identifier, globalvar)
 
         _mark_invalidated(base_assignment)
@@ -555,6 +681,78 @@ def _collect_slots(ast, identify_slots=False, unwarped=False):
     collector = _SlotsCollector(identify_slots, unwarped)
     traverse.traverse(collector, ast)
 
+    if identify_slots:
+        # A short-circuit merge can replace the original assignment.
+        # Repeated writes to the same temporary produce different sets
+        # of reaching definitions and must not count as repeated reads.
+        definitions = {info.slot_id: info.assignment for info in collector.slots}
+        stored = {info.slot_id for info in collector.slots
+                  if any(isinstance(use.path[-2], nodes.ExpressionsList)
+                         and isinstance(use.path[-3], nodes.Assignment) and use.identifier.id != -1
+                         for use in info.references[1:])}
+        indexed = {info.slot_id for info in collector.slots
+                   if any(isinstance(use.path[-2], nodes.GetItem) and use.identifier.id != -1
+                          for use in info.references[1:])}
+        for info in collector.slots + collector.unused:
+            # A copied loop bound moves to the loop header. Simplifying
+            # the preceding block alone cannot see that remaining read.
+            if (isinstance(info.assignment, nodes.Assignment)
+                    and any(isinstance(ref.path[-3], (nodes.NumericLoopWarp, nodes.IteratorWarp))
+                            for ref in info.references[1:] if len(ref.path) >= 3)):
+                source = info.assignment.expressions.contents[0]
+                if isinstance(source, nodes.Identifier) and source.type == source.T_SLOT:
+                    origin = definitions.get(source.id)
+                    if isinstance(origin, nodes.Assignment):
+                        origin._used_in_successor = True
+            consumers = {}
+            reads = {}
+            for ref in info.references[1:]:
+                if not hasattr(ref, "block_index") or isinstance(
+                        ref.path[-2], (nodes.VariablesList, nodes.NumericLoopWarp)):
+                    continue
+                key = tuple(getattr(ref.identifier, "_ids", ()))
+                if len(key) > 1 and isinstance(info.assignment, nodes.Assignment):
+                    # A loop-carried update such as i = i + step may
+                    # feed both a local exit test and the next iteration.
+                    # Inlining only the exit test loses the increment.
+                    source = info.assignment.expressions.contents[0]
+                    if (isinstance(source, nodes.BinaryOperator)
+                            and source.type >= source.T_ADD
+                            and has_same_table(source, info.references[0].identifier)):
+                        info.assignment._used_in_successor = True
+                    # A second join can add a conditional override. Keep
+                    # the earlier default on paths that bypass that write,
+                    # even when the merged value is returned directly.
+                    if any(set(earlier) < set(key) for earlier in consumers):
+                        info.references[0].identifier._multiple_blocks = True
+                    if ((isinstance(ref.path[-3], nodes.Return) and indexed.intersection(key))
+                            or (isinstance(ref.path[-2], nodes.GetItem) and stored.intersection(key))):
+                        info.assignment._used_in_successor = True
+                    addresses = reads.setdefault(key, set())
+                    addresses.add(getattr(ref.identifier, "_addr", None))
+                    if (len(info.assignment.destinations.contents) == 1 and
+                            ((isinstance(ref.path[-3], nodes.Return)
+                              and any(isinstance(use.path[-2], (nodes.BinaryOperator,
+                                                              nodes.ExpressionsList))
+                                      for use in info.references[1:] if use.identifier.id != -1)) or
+                             (len(addresses) > 1 and isinstance(ref.path[-2], (
+                                 nodes.GetItem, nodes.ExpressionsList, nodes.BinaryOperator))))):
+                        info.references[0].identifier._multiple_blocks = True
+                        info.assignment._used_in_successor = True
+                if (len(key) > 1 and isinstance(info.assignment, nodes.Assignment)
+                        and isinstance(ref.path[-2], nodes.ExpressionsList)
+                        and not isinstance(ref.path[-3], nodes.Return)):
+                    # Retain a copy that also feeds a local consumer.
+                    source = info.assignment.expressions.contents[0]
+                    if (isinstance(source, nodes.Identifier)
+                            and any(use.identifier.id != -1 for use in info.references[1:])):
+                        info.assignment._used_in_successor = True
+                if key and consumers.setdefault(key, ref.block_index) != ref.block_index:
+                    info.references[0].identifier._multiple_blocks = True
+                    if (isinstance(info.assignment, nodes.Assignment)
+                            and len(info.assignment.destinations.contents) == 1 and len(key) == 1):
+                        info.assignment._used_in_successor = True
+                    break
     return collector.slots, collector.unused
 
 
@@ -662,6 +860,8 @@ class _SlotsCollector(traverse.Visitor):
             self.block = None
 
             self.function = None
+            self.open_captures = {}
+            self.last_write = {}
 
     # ##
 
@@ -755,6 +955,16 @@ class _SlotsCollector(traverse.Visitor):
             if ref in visited:
                 continue
 
+            # Only outer registers survive entry into the body. Iterator
+            # variables and higher temporaries belong to the new iteration.
+            warp = ref.warp
+            if isinstance(warp, nodes.IteratorWarp) and warp.body is block:
+                if warp.variables.contents and index >= warp.variables.contents[0].slot:
+                    continue
+            if isinstance(warp, nodes.NumericLoopWarp) and warp.body is block:
+                if index >= warp.index.slot:
+                    continue
+
             found = self._find_slot_assignments(index, ref, visited)
             if found:
                 for info in found:
@@ -799,6 +1009,7 @@ class _SlotsCollector(traverse.Visitor):
         info.function = self._state().function
 
         self._set_slot(slot, info)
+        self._state().last_write[slot.slot] = info
 
     def _register_all_slots(self, node, slots):
         for slot in slots:
@@ -818,6 +1029,8 @@ class _SlotsCollector(traverse.Visitor):
             self._commit_slot(slot, node)
 
     def _register_slot_reference(self, info: 'SlotInfo', node, update_id=True):
+        if not update_id and isinstance(self._path[-2], (nodes.VariablesList, nodes.NumericLoopWarp)):
+            return
         reference = SlotReference()
         reference.identifier = node
 
@@ -838,6 +1051,8 @@ class _SlotsCollector(traverse.Visitor):
         # Copy the list, but not contents
         reference.path = self._path[:]
 
+        if self._identify and not update_id and info.references:
+            reference.block_index = self._state().block.index
         info.references.append(reference)
 
     # ##
@@ -847,6 +1062,11 @@ class _SlotsCollector(traverse.Visitor):
         self._skip = node.expressions
 
         self._register_all_slots(node, node.destinations.contents)
+        for dst in node.destinations.contents:
+            if isinstance(dst, nodes.Identifier) and dst.type == dst.T_SLOT:
+                end = self._state().open_captures.get(dst.slot, -1)
+                if getattr(dst, "_addr", 0) <= end:
+                    node._captured = True
 
     def leave_assignment(self, node):
         self._skip = None
@@ -872,8 +1092,20 @@ class _SlotsCollector(traverse.Visitor):
     # ##
 
     def visit_function_definition(self, node):
+        # FNEW implicitly reads its parent's registers. A callback can be
+        # their only remaining consumer after a method call was inlined.
+        state = self._state()
+        if self._identify and hasattr(state.function, "_closes"):
+            closures.protect(state, node, self._find_slot_assignments)
         self._push_state()
         self._state().function = node
+        if self._identify:
+            # The loop body can precede its header in bytecode order.
+            # Expose the incoming edge before collecting the body's reads.
+            for block in node.statements.contents:
+                warp = getattr(block, "warp", None)
+                if isinstance(warp, (nodes.IteratorWarp, nodes.NumericLoopWarp)):
+                    self._state().block_refs.setdefault(warp.body, set()).add(block)
 
         self._level += 1
 
