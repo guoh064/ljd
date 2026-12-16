@@ -35,7 +35,35 @@ def lookup():
     return node
 
 
+def global_key(name):
+    node = nodes.GetItem()
+    node.table = nodes.Identifier()
+    node.table.type = nodes.Identifier.T_BUILTIN
+    node.table.name = "_env"
+    node.key = string(name)
+    return node
+
+
 class SyntaxTests(unittest.TestCase):
+    def test_global_environment_keys(self):
+        for key, expected in [
+            ("story_1", "story_1"),
+            ("”STORY1”", 'getfenv(1)["”STORY1”"]'),
+            ("end", 'getfenv(1)["end"]'),
+            ("", 'getfenv(1)[""]'),
+            ('a"b\nc\nd\n', r'getfenv(1)["a\"b\nc\nd\n"]'),
+        ]:
+            with self.subTest(key=key):
+                self.assertEqual(render(assign(global_key(key))), "slot0 = " + expected)
+                store = assign(slot(1))
+                store.destinations.contents[0] = global_key(key)
+                self.assertEqual(render(store), expected + " = slot1")
+
+    def test_global_function_with_reserved_key(self):
+        store = assign(nodes.FunctionDefinition())
+        store.destinations.contents[0] = global_key("end")
+        self.assertEqual(render(store), 'getfenv(1)["end"] = function ()\nend')
+
     def test_separate_calls_only_after_prefix_expressions(self):
         for value, separator in [(slot(2), True), (lookup(), True), (call(slot(1)), True),
                                  (nodes.TableConstructor(), False), (string("abc"), False)]:

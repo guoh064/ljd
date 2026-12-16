@@ -362,23 +362,9 @@ class Visitor(traverse.Visitor):
         if not isinstance(dst, nodes.GetItem):
             return False
 
-        # It's key must be a constant
-        if not isinstance(dst.key, nodes.Constant):
+        # Function declaration syntax cannot contain bracket lookups.
+        if not is_valid_name(dst.key):
             return False
-
-        # Ensure the key is a string
-        if dst.key.type != nodes.Constant.T_STRING:
-            return False
-
-        # Ensure the key is alphanumeric, and the first character is a letter
-        key = dst.key.value
-        if key[0].isdigit():
-            # TODO I don't think the code in this generator checks this - so you can end up with a.1234.b
-            return False
-
-        for char in key:
-            if not char.isalnum() and char != "_":
-                return False
 
         # Finally, recurse up the chain
         return self._is_acceptable_func_dst(dst.table)
@@ -621,12 +607,17 @@ class Visitor(traverse.Visitor):
         valid_name = is_valid_name(key)
 
         if self._is_global(node):
-            assert valid_name
-
             self._skip(base)
-            self._skip(key)
-
-            self._write(key.value)
+            if valid_name:
+                self._skip(key)
+                self._write(key.value)
+            else:
+                # LuaJIT GGET/GSET can use keys that are not Lua identifiers.
+                # Preserve the current function environment and the literal key.
+                self._write("getfenv(1)[")
+                self._skip(key)
+                self._write_quoted_string(key.value)
+                self._write("]")
 
             return
 
@@ -965,15 +956,16 @@ class Visitor(traverse.Visitor):
 
             self._write("]" + equals + "]")
         else:
-            text = node.value
+            self._write_quoted_string(node.value)
 
-            text = text.replace("\\", "\\\\")
-            text = text.replace("\t", "\\t")
-            text = text.replace("\n", "\\n")
-            text = text.replace("\r", "\\r")
-            text = text.replace("\"", "\\\"")
+    def _write_quoted_string(self, text):
+        text = text.replace("\\", "\\\\")
+        text = text.replace("\t", "\\t")
+        text = text.replace("\n", "\\n")
+        text = text.replace("\r", "\\r")
+        text = text.replace("\"", "\\\"")
 
-            self._write('"' + text + '"')
+        self._write('"' + text + '"')
 
     def visit_primitive(self, node):
         if node.type == nodes.Primitive.T_FALSE:
